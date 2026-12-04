@@ -10,8 +10,7 @@ internal struct FileMetaData
     public const uint MaxFileSize = 0;
     public const ulong MaxTimestamp = 0;
     
-    private uint meta;
-    private uint timestamp_a;
-    private ushort timestamp_b;
-
+    private uint meta; // [0] isRemoved(1), [1] isDir(1), [2] FileSize(30)
+    private uint timestamp_a; // [0] timestamp(32)
+    private ushort timestamp_b; // [0] timestamp(10), [10] reserved(6)
 }
