@@ -487,3 +487,6 @@ $RECYCLE.BIN/
 appsettings.Development.json
 appsettings.Local.json
 .cache
+
+# vscode
+.vscode/
