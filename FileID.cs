@@ -1,14 +1,31 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Microsoft.AspNetCore.SignalR;
 
 namespace fileDAGService;
 
-[StructLayout(LayoutKind.Sequential4)]
-internal struct FileID
+[StructLayout(LayoutKind.Sequential, Size = 4)]
+internal readonly struct FileID
 {
-    private readonly uint fileID; // [0] Category(5), [5] LocalID(24), [29] Reserved(3)
+    private const uint CategoryMask = 0x1Fu;
+    private const uint IndexMask = 0xFF_FFFFu;
+    private const int IndexShift = 5;
 
-    ushort GetCategory(){}
-    int GetIndex(){}
+    // [0] Category(5), [5] LocalID(24), [29] Reserved(3)
+    private readonly uint fileID;
+    public FileID(int category, int index)
+    {
+        if ((uint)category > CategoryMask)
+            throw new ArgumentOutOfRangeException(nameof(category));
 
-    FileID(int category, int index)
+        if ((uint)index > IndexMask)
+            throw new ArgumentOutOfRangeException(nameof(index));
+
+        fileID = (uint)category | ((uint)index << IndexShift);
+    }
+    
+    internal ushort Category => (ushort)(fileID & CategoryMask);
+
+    internal int Index => (int)((fileID >> IndexShift) & IndexMask);
+    
 }
