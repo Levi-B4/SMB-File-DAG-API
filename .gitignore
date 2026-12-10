@@ -490,3 +490,6 @@ appsettings.Local.json
 
 # vscode
 .vscode/
+
+# secrets (processor)
+*.secret.cs

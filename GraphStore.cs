@@ -6,88 +6,65 @@ using System.Runtime.CompilerServices;
 
 namespace fileDAGService;
 
-internal class GraphStore
+public class GraphStore
 {
-    private enum Categories
-    {
-        a,
-        b,
-        c,
-        d,
-        e,
-        f,
-        g,
-        h,
-        i,
-        j
-    }
-    const int CacheHeaderByteSize = 17; // cacheID(4), cacheVersion(1), nFiles(4), nDir(4), nEdges(4)
+    const int CacheHeaderByteSize = 13; // cacheID(4), cacheVersion(1), nFiles(4), nEdges(4)
     const uint CacheID = 0x4956454C; // "LEVI"
     const byte CacheVersion = 1;
     const int MaxNameChars = 256;
     
     private readonly string cachePath;
-    private readonly string targetDirectoryPath;
 
     // add new files to the end, deleted files are removed in place until downtime for update
-    // files[category][localID] = file meta
-    private List<FileMetaData>[] files = new List<FileMetaData>[Enum.GetValues<Categories>().Length];
-    private List<DirectoryMetaData> directories = [];
+    private List<FileMetaData> fileMetas = [];
+    private List<string> fileNames = [];
+    private Dictionary<string, int> nameToId = new(StringComparer.OrdinalIgnoreCase);
 
-    // offset list of parent egdes with a list used as an offset key.
-    // parentEdgeOffset[source_category][source_localID] = source parent list starting index
-    // parentEdgeOffset[source_category][source_localID + 1] = source parent list ending index
-    // edgesToParents[index] = ID of parent
-    private List<int>[] parentEdgeOffset = new List<int>[Enum.GetValues<Categories>().Length]; // last index will be the last index of edgesToParents
-    private List<FileID> edgesToParents = [];
+    // offset list of child egdes with a list used as an offset key.
+        // childEdgeOffsets[sourceParentIndex] = sourceParent edge list starting index
+        // childEdgeOffsets[sourceParentIndex + 1] = sourceParent edge list ending index
+        // edgesToChildren[] = ID of child
+    private List<int> childEdgeOffsets = []; // last index will be the last index of edgesToChildren
+    private List<int> edgesToChildren = [];
 
-    // same as parent lists
-    private List<int>[] childEdgeOffset = new List<int>[Enum.GetValues<Categories>().Length]; // last index will be the last index of edgesToChildren
-    private List<FileID> edgesToChildren = [];
-
+    // same as child lists
+    private List<int> parentEdgeOffsets = []; // last index will be the last index of edgesToParents
+    private List<int> edgesToParents = [];
+    
 
     // dict to quickly find new edges, to be searched after the above static lists. This should stay small so should not matter as much.
     // this will be a log to quickly change and use for updates during downtime
-    private Dictionary<FileID, List<FileID>> addedParentEdges = [];
-    private Dictionary<FileID, List<FileID>> addedChildEdges = [];
+    private Dictionary<int, List<int>> addedParentEdges = [];
+    private Dictionary<int, List<int>> addedChildEdges = [];
 
+    internal int FileCount() => fileMetas.Count;
 
-    // quick access to find strings and ID's to correlate each link file/directory to its ID
-    private Dictionary<string, FileID> fileNameToId = new(StringComparer.OrdinalIgnoreCase);
-    private Dictionary<string, int> directoryNametoIndex= new(StringComparer.OrdinalIgnoreCase);
-    private List<string>[] fileIDToName = new List<string>[Enum.GetValues<Categories>().Length];
-    private List<string> directoryIndexToName = [];
-
-
-
-    internal GraphStore(string cachePath, string targetDirectoryPath)
+    internal GraphStore(string cachePath, int expectedFileCount, int expectedEdgeCount)
     {
         this.cachePath = cachePath;
-        this.targetDirectoryPath = targetDirectoryPath;
 
-        for (int i = 0; i < files.Length; i++)
-        {
-            files[i] = [];
-            fileIDToName[i] = [];
-            childEdgeOffset[i] = [];
-            parentEdgeOffset[i] = [];
-        }
+        fileMetas.EnsureCapacity(expectedFileCount);
+        fileNames.EnsureCapacity(expectedFileCount);
+        nameToId.EnsureCapacity(expectedFileCount);
+
+        parentEdgeOffsets.EnsureCapacity(expectedFileCount + 1);
     }
 
-    internal int ScannedFiles
+    internal void StoreFiles(List<FileSystemInfo> files)
     {
-        get
-        {
-            int total = 0;
-            for (int i = 0; i < files.Length; i ++)
-            {
-                total += files[i].Count;
-            }
-            return total;
-        }
-    }
 
-    internal int ScannedDirectories => directories.Count;
+    }
+    
+    internal void StoreFile(FileInfo file)
+    {
+        System.Diagnostics.Debug.Assert(file.Name.Length <= MaxNameChars);
+
+        FileMetaData meta = new(file);
+        int id = fileMetas.Count;
+        fileMetas.Add(meta);
+        nameToId.Add(file.Name, id);
+        fileNames.Add(file.Name);
+    }
 
     internal void InitialRun()
     {
@@ -98,47 +75,6 @@ internal class GraphStore
             Update();
             return;
         }
-            
-        DirectoryInfo dirInfo = new(targetDirectoryPath);
-        int fileCount = 0;
-        int directoryCount = 0;
-
-        foreach (FileSystemInfo entry in dirInfo.EnumerateFileSystemInfos())
-        {
-
-            if (entry is FileInfo file)
-            {
-                System.Diagnostics.Debug.Assert(file.Name.Length <= MaxNameChars);
-
-                int category = 0;
-
-                FileMetaData meta = new(file);
-                FileID id = new(category, fileCount);
-
-                files[category].Add(meta);
-                fileNameToId.Add(file.Name, id);
-                fileIDToName[id.Category].Add(file.Name);
-
-
-                fileCount++;
-            }
-            else if (entry is DirectoryInfo dir)
-            {
-                DirectoryMetaData meta = new(dir);
-
-                directories.Add(meta);
-                directoryNametoIndex.Add(dir.Name, directoryCount);
-                directoryIndexToName.Add(dir.Name);
-
-                
-                directoryCount++;
-            }
-            else
-            {
-                throw new ArgumentException($"Unsupported FileSystemInfo type: {entry.GetType().Name}", nameof(entry));
-            }
-        }
-
     }
 
     internal void SaveCache()
@@ -151,43 +87,22 @@ internal class GraphStore
         using (var writer = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false))
         {
             // 1. Write Header
+            System.Diagnostics.Debug.Assert(fileMetas.Count == fileNames.Count);
+
             writer.Write(CacheID);
             writer.Write(CacheVersion);
-            
-            int totalFiles = 0;
-            for (int i = 0; i < files.Length; i++)
-                totalFiles += files[i].Count;
-            writer.Write((uint)totalFiles);
-            
-            writer.Write((uint)directories.Count);
+            writer.Write((uint)fileMetas.Count);
             writer.Write((uint)edgesToChildren.Count);
 
-            // 2. Write File Categories
-            for (int cat = 0; cat < files.Length; cat++)
-            {
-                List<FileMetaData> metas = files[cat];
-                List<string> names = fileIDToName[cat];
-                System.Diagnostics.Debug.Assert(metas.Count == names.Count);
-
-                writer.Write((uint)metas.Count);
-                writer.Write(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(metas)));
-                foreach (string name in names)
-                    writer.Write(name); // 7-bit length prefix, UTF8
-            }
-
-            // 3. Write Directories
-            writer.Write(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(directories)));
-            foreach (string name in directoryIndexToName)
-                writer.Write(name);
+            // 2. write metas
+            writer.Write(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(fileMetas)));
+            
+            // 3. write names
+            foreach (string name in fileNames)
+                writer.Write(name); // 7-bit length prefix, UTF8
 
             // 4. Write Edges
-            for (int cat = 0; cat < files.Length; cat++)
-            {
-                List<int> offsets = childEdgeOffset[cat];
-
-                writer.Write((uint)offsets.Count);
-                writer.Write(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(offsets)));
-            }
+            writer.Write(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(childEdgeOffsets)));
             writer.Write(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(edgesToChildren)));
 
             // flush Write
@@ -210,69 +125,40 @@ internal class GraphStore
 
             // 1. Header
             if (fs.Length < CacheHeaderByteSize) return false;
+
             if (reader.ReadUInt32() != CacheID) return false;
             if (reader.ReadByte() != CacheVersion) return false;
+            int nFiles = (int)checked(reader.ReadUInt32());
+            int nEdges = (int)checked(reader.ReadUInt32());
 
-            int nFiles = checked((int)reader.ReadUInt32());
-            int nDirs  = checked((int)reader.ReadUInt32());
-            int nEdges = checked((int)reader.ReadUInt32());
-
-            Console.WriteLine($"nFiles:{nFiles}, nDirs:{nDirs}, nEdges:{nEdges} ");
+            Console.WriteLine($"nFiles:{nFiles}, nEdges:{nEdges} ");
 
             Clear();
 
-            fileNameToId.EnsureCapacity(nFiles);
-            directoryNametoIndex.EnsureCapacity(nDirs);
-            directoryIndexToName.EnsureCapacity(nDirs);
+            // 2.a read metadata
+            ReadInto(fs, fileMetas, nFiles);
 
-            // 2. File categories
-            int totalFiles = 0;
-            for (int cat = 0; cat < files.Length; cat++)
-            {
-                // 2.a read metadata
-                int count = checked((int)reader.ReadUInt32());
-                ReadInto(fs, files[cat], count);
-
-                // 2.b read names
-                List<string> names = fileIDToName[cat];
-                names.EnsureCapacity(count);
-                for (int i = 0; i < count; i++)
-                {
-                    string name = reader.ReadString();
-                    names.Add(name);
-                    fileNameToId.Add(name, new FileID(cat, i));
-                }
-                totalFiles += count;
-            }
-            Console.WriteLine(totalFiles);
-            if (totalFiles != nFiles)
-            {
-                // TODO: fix silent throws for ASP.NET, need more catches
-                throw new InvalidDataException($"File count does not match header.\n header: {nFiles}, cached: {totalFiles}");
-            }
-            // 3. Directories
-                // 3.a read meta data 
-            ReadInto(fs, directories, nDirs);
-            
-                // 3.b read names
-            for (int i = 0; i < nDirs; i++)
+            // 2.b read names
+            fileNames.EnsureCapacity(nFiles);
+            nameToId.EnsureCapacity(nFiles);
+            for (int i = 0; i < nFiles; i++)
             {
                 string name = reader.ReadString();
-                directoryIndexToName.Add(name);
-                directoryNametoIndex.Add(name, i);
+                fileNames.Add(name);
+                nameToId.Add(name, i);
             }
 
-            // 4. Edges
-            for (int cat = 0; cat < files.Length; cat++)
-            {
-                int count = checked((int)reader.ReadUInt32());
-                ReadInto(fs, childEdgeOffset[cat], count);
-            }
+            // 3. read edges
+            /****** changing count for testing *****/
+            nFiles = -1;     //***********************************       
+            ReadInto(fs, childEdgeOffsets, nFiles + 1);
             ReadInto(fs, edgesToChildren, nEdges);
 
-            // 5. Ensure whole file was used
+            // 4. Ensure whole file was used
             if (fs.Position != fs.Length)
                 throw new InvalidDataException("Unexpected trailing data.");
+
+            CreateParentsEdges();
 
             return true;
         }
@@ -280,6 +166,7 @@ internal class GraphStore
                                     or OverflowException or ArgumentException)
         {
             Clear();
+            Console.WriteLine(ex.Message);
             return false;
         }
     }
@@ -296,60 +183,36 @@ internal class GraphStore
     }
 
     private void Clear()
-    {
-        for (int i = 0; i < files.Length; i++)
-        {
-            files[i].Clear();
-            fileIDToName[i].Clear();
-            childEdgeOffset[i].Clear();
-            parentEdgeOffset[i].Clear();
-        }
-        directories.Clear();
-        directoryIndexToName.Clear();
+    {        
+        fileMetas.Clear();
+        fileNames.Clear();
+        
+        childEdgeOffsets.Clear();
+        parentEdgeOffsets.Clear();
         edgesToChildren.Clear();
         edgesToParents.Clear();
+
         addedParentEdges.Clear();
         addedChildEdges.Clear();
-        fileNameToId.Clear();
-        directoryNametoIndex.Clear();
+        
+        nameToId.Clear();
     }
 
     internal void Update()
     {
-        /*
-        Optimize()
-        SaveCache() // put a changing flag at the top maybe in case of network error or crash
-        isChanging = true;
-
-        toUpdate = List<FileID>
-
-        meta = read directory meta
-
-        for current each meta
-            id = nameToID(fileName)
-            if(id not in nameToID){
-                continue (they will get caught if used by one of the updated files)
-            }
-
-            oldMeta = files[id.category][id.index]
-            if current != oldMeta{
-                oldMeta = current;
-                toUpdate = List<FileID>
-            }
-
-
-            ******* not done
-        
-
-        isChanging = false;
-        */
-
+        Optimize();
     }
 
 
     // ToDo: get slow working version first
     internal void Optimize()
     {
-        
+
+    }
+
+
+    internal void CreateParentsEdges()
+    {
+        return;
     }
 }

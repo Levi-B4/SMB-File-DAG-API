@@ -4,12 +4,26 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Configuration.AddJsonFile("appsettings.local.json", optional: true, reloadOnChange: false);
 
 // set paths
-string? targetDir = builder.Configuration["GraphStore:TargetDirectoryPath"];
-string? cachePath = builder.Configuration["GraphStore:CachePath"];
-if (string.IsNullOrWhiteSpace(targetDir) || string.IsNullOrWhiteSpace(cachePath))
-    throw new InvalidOperationException("Set GraphStore:TargetDirectoryPath and GraphStore:CachePath in appsettings.Local.json.");
+string? processorTypeName = builder.Configuration["ProcessorSettings:ProcessorType"];
+string? cachePath = builder.Configuration["ProcessorSettings:CachePath"];
+List<string> otherSettings = builder.Configuration.GetSection("ProcessorSettings:OtherSettings").Get<List<string>>() ?? [];
 
-GraphStore store = new(cachePath, targetDir);
+if(string.IsNullOrWhiteSpace(processorTypeName))
+    throw new InvalidOperationException("Set ProcessorSettings:ProcessorType in appsettings.Local.json.");
+if (string.IsNullOrWhiteSpace(cachePath))
+    throw new InvalidOperationException("Set ProcessorSettings:CachePath in appsettings.Local.json.");
+
+Type processorType = Type.GetType(processorTypeName, throwOnError: true)!;
+
+FileProcessorBase processor = (FileProcessorBase)Activator.CreateInstance(
+    processorType,
+    cachePath,
+    otherSettings,
+    1_000,
+    1_000
+)!;
+
+
 BuildStatus buildStatus = new();
 SemaphoreSlim saveLock = new(1, 1);
 
@@ -31,7 +45,7 @@ app.Use(async (context, next) =>
     await context.Response.WriteAsJsonAsync(new
     {
         state = buildStatus.State.ToString(),
-        scannedFiles = store.ScannedFiles,
+        scannedFiles = processor.FileCount(),
         elapsedSeconds = (int)(DateTime.UtcNow - buildStatus.StartedUtc).TotalSeconds,
         error = buildStatus.Error
     });
@@ -39,7 +53,11 @@ app.Use(async (context, next) =>
 
 app.MapGet("/", () => "Hello World!");
 
-app.MapGet("/status", () => Results.Ok(new { state = buildStatus.State.ToString() }));
+app.MapGet("/status", () => Results.Ok(new
+{
+    state = buildStatus.State.ToString(),
+    loadedFiles = processor.FileCount()
+}));
 
 app.MapPost("/save", async Task<IResult> () =>
 {
@@ -47,8 +65,8 @@ app.MapPost("/save", async Task<IResult> () =>
         return Results.Conflict("A save is already running.");
     try
     {
-        await Task.Run(store.SaveCache);
-        return Results.Ok($"Saved {store.ScannedFiles} files and {store.ScannedDirectories} directories.");
+        await Task.Run(processor.Save);
+        return Results.Ok($"Saved {processor.FileCount()} files.");
     }
     finally
     {
@@ -61,8 +79,9 @@ _ = Task.Run(() =>
 {
     try
     {
-        store.InitialRun();
+        processor.InitialRun();
         buildStatus.MarkReady();
+        app.Logger.LogInformation("Initial run loaded {FileCount} files", processor.FileCount());
     }
     catch (Exception ex)
     {
